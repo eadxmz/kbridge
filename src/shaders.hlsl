@@ -1,12 +1,10 @@
 // ============================================================================
-// KBridge v0.6.1 — Intel HD Graphics 4400 Dual-GPU Offload Frame Gen Shaders
-// Modes:
-//   1. Pyramid Optical Flow (2-level Coarse 1/8 -> Fine 1/4 Block Matching + Smooth)
-//   2. Ultra-Lite Lucas-Kanade (Single-pass PS 4.0 Gradient Optical Flow)
-//   3. Adaptive Video Smoother (Scene-cut aware 24/30 -> 60 fps temporal warp)
-// Latency:
-//   ZeroLag-X Predictive Extrapolation (0-frame hold + mouse-delta camera vector)
-//   vs Classic Bidirectional Interpolation
+// KBridge v2.0 — ZeroLag-X Dual-GPU & Primary-GPU Optical Flow Frame Gen Shaders
+// Fixes in v2.0:
+//   - Added PS_DownsampleR for single-channel R16_FLOAT pyramid downsampling
+//     (fixes v0.6.1 0.299x luma attenuation on 1/8 coarse pyramid level)
+//   - Corrected Classic Interpolation forward/backward warp signs
+//   - Added optional split-line verification guide for live motion inspection
 // ============================================================================
 
 cbuffer FrameGenParams : register(b0) {
@@ -18,7 +16,7 @@ cbuffer FrameGenParams : register(b0) {
     float  zeroLagExtrap;   // 1.0 = ZeroLag-X Forward Extrapolation, 0.0 = Classic Interpolation
     float  hudThreshold;    // Static HUD luma diff threshold (~0.015)
     float  sceneCutThresh;  // Scene-cut fallback threshold
-    float  _pad;
+    float  debugSplitLine;  // > 0.5 draws split verification bar (left=real, right=synthesized)
 };
 
 Texture2D texPrev   : register(t0);
@@ -31,7 +29,6 @@ struct VSOut {
     float2 uv  : TEXCOORD0;
 };
 
-// Fullscreen triangle without any vertex buffer
 VSOut VS_Fullscreen(uint id : SV_VertexID) {
     VSOut o;
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -44,13 +41,24 @@ float Luma(float3 rgb) {
     return dot(rgb, float3(0.299, 0.587, 0.114));
 }
 
-// Pass 0: Downsample RGB frame to Luma (R16F)
+// Pass 0a: Downsample BGRA frame to R16_FLOAT Luma
 float PS_LumaDownsample(VSOut i) : SV_TARGET {
     float3 c = texCurr.Sample(samLin, i.uv).rgb;
     return Luma(c);
 }
 
+// Pass 0b: Downsample single-channel R16_FLOAT Luma (1/4 -> 1/8) without RGB weights
+float PS_DownsampleR(VSOut i) : SV_TARGET {
+    float2 off = flowTexelSize * 0.5;
+    float s0 = texCurr.Sample(samLin, i.uv + float2(-off.x, -off.y)).r;
+    float s1 = texCurr.Sample(samLin, i.uv + float2( off.x, -off.y)).r;
+    float s2 = texCurr.Sample(samLin, i.uv + float2(-off.x,  off.y)).r;
+    float s3 = texCurr.Sample(samLin, i.uv + float2( off.x,  off.y)).r;
+    return 0.25 * (s0 + s1 + s2 + s3);
+}
+
 // Pass 1 (Pyramid Level 0 — 1/8 res): Coarse 5x5 Block Matching (SAD)
+// Flow convention: MV points from Prev -> Curr (P_curr = P_prev + MV)
 float2 PS_PyramidCoarse(VSOut i) : SV_TARGET {
     float2 bestMv = float2(0.0, 0.0);
     float bestCost = 1e9;
@@ -72,7 +80,7 @@ float2 PS_PyramidCoarse(VSOut i) : SV_TARGET {
                     cost += abs(lCurr - lPrev);
                 }
             }
-            cost += length(candMv) * 0.15;
+            cost += length(candMv) * 0.12;
             if (cost < bestCost) {
                 bestCost = cost;
                 bestMv = candMv;
@@ -105,7 +113,7 @@ float2 PS_PyramidFine(VSOut i) : SV_TARGET {
                     cost += abs(lCurr - lPrev);
                 }
             }
-            cost += length(candMv - baseMv) * 0.10;
+            cost += length(candMv - baseMv) * 0.08;
             if (cost < bestCost) {
                 bestCost = cost;
                 bestMv = candMv;
@@ -115,7 +123,7 @@ float2 PS_PyramidFine(VSOut i) : SV_TARGET {
     return bestMv;
 }
 
-// Pass 2b: 3x3 Motion Vector Smoothing (Edge-preserving weighted filter to kill jitter)
+// Pass 2b: 3x3 Edge-Preserving Motion Vector Smoothing
 float2 PS_SmoothFlow(VSOut i) : SV_TARGET {
     float2 center = texFlow.Sample(samLin, i.uv).rg;
     float2 acc = center * 4.0;
@@ -186,7 +194,7 @@ float2 PS_LucasKanade(VSOut i) : SV_TARGET {
     return mv;
 }
 
-// Pass 3a: Passthrough real frame (Zero-Hold immediate presentation)
+// Pass 3a: Passthrough real frame
 float4 PS_Passthrough(VSOut i) : SV_TARGET {
     return float4(texCurr.Sample(samLin, i.uv).rgb, 1.0);
 }
@@ -194,6 +202,16 @@ float4 PS_Passthrough(VSOut i) : SV_TARGET {
 // Pass 3b: Final Frame Synthesis (ZeroLag-X Predictive Extrapolation OR Classic Interpolation)
 float4 PS_Synthesize(VSOut i) : SV_TARGET {
     float3 rawCurr = texCurr.Sample(samLin, i.uv).rgb;
+
+    if (debugSplitLine > 0.5) {
+        if (abs(i.uv.x - 0.5) < texelSize.x * 1.5) {
+            return float4(0.0, 0.66, 1.0, 1.0);
+        }
+        if (i.uv.x < 0.5) {
+            return float4(rawCurr, 1.0);
+        }
+    }
+
     float3 rawPrev = texPrev.Sample(samLin, i.uv).rgb;
     float staticDiff = abs(Luma(rawCurr) - Luma(rawPrev));
 
@@ -222,8 +240,11 @@ float4 PS_Synthesize(VSOut i) : SV_TARGET {
         float3 outRgb = lerp(warpedCurr, rawCurr, disoccFallback * 0.75);
         return float4(outRgb, 1.0);
     } else {
-        float2 uvPrev = saturate(i.uv + mv * alpha);
-        float2 uvCurr = saturate(i.uv - mv * (1.0 - alpha));
+        // Bidirectional midpoint t = alpha between Prev (t=0) and Curr (t=1):
+        // Given forward flow MV (Prev -> Curr), at t=alpha an object at i.uv
+        // came from (i.uv - mv * alpha) in Prev and moves to (i.uv + mv * (1 - alpha)) in Curr.
+        float2 uvPrev = saturate(i.uv - mv * alpha);
+        float2 uvCurr = saturate(i.uv + mv * (1.0 - alpha));
         float3 cPrev = texPrev.Sample(samLin, uvPrev).rgb;
         float3 cCurr = texCurr.Sample(samLin, uvCurr).rgb;
 

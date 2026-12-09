@@ -1,7 +1,10 @@
 use anyhow::Result;
+use std::os::windows::process::CommandExt;
 use std::process::Command;
 use winreg::enums::*;
 use winreg::RegKey;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const DISPLAY_CLASS_ROOT: &str =
     r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
@@ -33,6 +36,7 @@ pub fn detect_active_intel_gpu_class_key() -> (String, bool) {
 }
 
 pub fn apply_live_gpu_registry_flags(overdrive: bool) -> Result<()> {
+    let _ = crate::rollback::ensure_pre_patch_snapshot();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let (gpu_path, is_haswell) = detect_active_intel_gpu_class_key();
     let (gpu_key, _) = hklm.create_subkey(&gpu_path)?;
@@ -93,6 +97,7 @@ pub fn apply_live_gpu_registry_flags(overdrive: bool) -> Result<()> {
 }
 
 pub fn apply_win10_11_os_tweaks() -> Result<()> {
+    let _ = crate::rollback::ensure_pre_patch_snapshot();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
 
@@ -150,11 +155,11 @@ pub fn apply_win10_11_os_tweaks() -> Result<()> {
     enable_msi_and_high_irq_priority(&hklm)?;
     apply_ultimate_power_plan();
 
-    let _ = Command::new("bcdedit").args(["/set", "disabledynamictick", "yes"]).output();
-    let _ = Command::new("bcdedit").args(["/deletevalue", "useplatformclock"]).output();
+    let _ = Command::new("bcdedit").args(["/set", "disabledynamictick", "yes"]).creation_flags(CREATE_NO_WINDOW).output();
+    let _ = Command::new("bcdedit").args(["/deletevalue", "useplatformclock"]).creation_flags(CREATE_NO_WINDOW).output();
 
-    let _ = Command::new("sc").args(["stop", "SysMain"]).output();
-    let _ = Command::new("sc").args(["config", "SysMain", "start=", "disabled"]).output();
+    let _ = Command::new("sc").args(["stop", "SysMain"]).creation_flags(CREATE_NO_WINDOW).output();
+    let _ = Command::new("sc").args(["config", "SysMain", "start=", "disabled"]).creation_flags(CREATE_NO_WINDOW).output();
 
     println!("[+] Applied ALL Max OS, Kernel, MMCSS Playback/Games, Power Plan, Core-Unpark & IRQ tweaks.");
     Ok(())
@@ -163,9 +168,11 @@ pub fn apply_win10_11_os_tweaks() -> Result<()> {
 fn set_power_val(sub: &str, setting: &str, val: &str) {
     let _ = Command::new("powercfg")
         .args(["/SETACVALUEINDEX", "SCHEME_CURRENT", sub, setting, val])
+        .creation_flags(CREATE_NO_WINDOW)
         .output();
     let _ = Command::new("powercfg")
         .args(["/SETDCVALUEINDEX", "SCHEME_CURRENT", sub, setting, val])
+        .creation_flags(CREATE_NO_WINDOW)
         .output();
 }
 
@@ -210,7 +217,7 @@ fn apply_ultimate_power_plan() {
         "48e6b7a6-50f5-4782-a5d4-53bb8f07e226",
         "0",
     );
-    let _ = Command::new("powercfg").args(["/SETACTIVE", "SCHEME_CURRENT"]).output();
+    let _ = Command::new("powercfg").args(["/SETACTIVE", "SCHEME_CURRENT"]).creation_flags(CREATE_NO_WINDOW).output();
 }
 
 fn enable_msi_and_high_irq_priority(hklm: &RegKey) -> Result<()> {
