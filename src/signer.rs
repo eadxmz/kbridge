@@ -2,8 +2,11 @@ use anyhow::{Context, Result};
 use std::ffi::c_void;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use winreg::enums::*;
 use winreg::RegKey;
 
@@ -24,7 +27,7 @@ const DRIVER_ACTION_VERIFY: Guid = Guid {
 
 const INSTALLFLAG_FORCE: u32 = 0x0000_0001;
 
-#[link(name = "newdev")]
+#[link(name = "newdev", kind = "raw-dylib")]
 extern "system" {
     fn UpdateDriverForPlugAndPlayDevicesW(
         hwndParent: *mut c_void,
@@ -35,7 +38,7 @@ extern "system" {
     ) -> i32;
 }
 
-#[link(name = "wintrust")]
+#[link(name = "wintrust", kind = "raw-dylib")]
 extern "system" {
     fn CryptCATCDFOpen(pwszFilePath: *const u16, pfnParseError: *const c_void) -> *mut c_void;
     fn CryptCATCDFEnumCatAttributes(
@@ -257,7 +260,11 @@ pub fn generate_cat_natively(driver_dir: &Path) -> Result<()> {
 }
 
 fn purge_stale_oem_packages() {
-    if let Ok(out) = Command::new("pnputil").args(["/enum-drivers"]).output() {
+    if let Ok(out) = Command::new("pnputil")
+        .args(["/enum-drivers"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
         let text = String::from_utf8_lossy(&out.stdout);
         let mut current_oem: Option<String> = None;
         for line in text.lines() {
@@ -275,7 +282,8 @@ fn purge_stale_oem_packages() {
                         println!("[*] Removing stale DriverStore package {} ({})...", oem, v);
                         let _ = Command::new("pnputil")
                             .args(["/delete-driver", oem, "/uninstall", "/force"])
-                            .status();
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output();
                         current_oem = None;
                     }
                 }
@@ -354,8 +362,8 @@ pub fn sign_and_install_driver(
     generate_cat_natively(driver_dir)?;
 
     if enable_testmode {
-        let _ = Command::new("bcdedit").args(["/set", "testsigning", "on"]).status();
-        let _ = Command::new("bcdedit").args(["/set", "nointegritychecks", "on"]).status();
+        let _ = Command::new("bcdedit").args(["/set", "testsigning", "on"]).creation_flags(CREATE_NO_WINDOW).output();
+        let _ = Command::new("bcdedit").args(["/set", "nointegritychecks", "on"]).creation_flags(CREATE_NO_WINDOW).output();
     }
 
     let abs_dir = driver_dir.canonicalize().unwrap_or_else(|_| driver_dir.to_path_buf());
@@ -389,8 +397,10 @@ pub fn sign_and_install_driver(
 
     let status = Command::new("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_script])
-        .status()
-        .context("Failed to execute PowerShell Authenticode signing")?;
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("Failed to execute PowerShell Authenticode signing")?
+        .status;
 
     if status.success() {
         println!("[+] Signed igdlh.cat with local Trusted Root & TrustedPublisher certificate.");
@@ -413,7 +423,8 @@ pub fn sign_and_install_driver(
         println!("[*] Staging fresh signed driver package into Windows DriverStore...");
         let _ = Command::new("pnputil")
             .args(["/add-driver", &clean_inf])
-            .status()?;
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
 
         let hw_ids = detect_intel_gpu_hardware_ids();
         let inf_wide = to_wide(&clean_inf);

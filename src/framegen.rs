@@ -2,11 +2,12 @@ use anyhow::{anyhow, Context, Result};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, ID3DInclude, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
@@ -26,25 +27,28 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R16_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory2, IDXGIOutput1,
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory2, IDXGIOutput, IDXGIOutput1,
     IDXGIOutputDuplication, IDXGIResource, IDXGISwapChain1, IDXGISwapChain2,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_PRESENT,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetSystemMetrics, PeekMessageW, RegisterClassW, SetLayeredWindowAttributes,
-    SetWindowDisplayAffinity, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, LWA_ALPHA, MSG,
-    PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    PeekMessageW, RegisterClassW, SetWindowDisplayAffinity, ShowWindow, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, MSG, PM_REMOVE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
+    WDA_MONITOR, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_POPUP,
 };
 
+use crate::config::{FrameGenEngine, FrameGenLatency, FrameGenSettings};
 use crate::daemon::lock_kernel_timer_05ms;
+use crate::ipc::FrameGenLiveStatus;
+use crate::logger;
 
 const SHADER_SRC: &str = include_str!("shaders.hlsl");
 
@@ -55,10 +59,29 @@ pub enum FrameGenMode {
     AdaptiveVideoSmoother = 2,
 }
 
+impl From<FrameGenEngine> for FrameGenMode {
+    fn from(v: FrameGenEngine) -> Self {
+        match v {
+            FrameGenEngine::PyramidOpticalFlow => Self::PyramidOpticalFlow,
+            FrameGenEngine::UltraLiteLucasKanade => Self::UltraLiteLucasKanade,
+            FrameGenEngine::AdaptiveVideoSmoother => Self::AdaptiveVideoSmoother,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum LatencyMode {
     ZeroLagExtrapolation,
     ClassicInterpolation,
+}
+
+impl From<FrameGenLatency> for LatencyMode {
+    fn from(v: FrameGenLatency) -> Self {
+        match v {
+            FrameGenLatency::ZeroLagExtrapolation => Self::ZeroLagExtrapolation,
+            FrameGenLatency::ClassicInterpolation => Self::ClassicInterpolation,
+        }
+    }
 }
 
 #[repr(C)]
@@ -72,7 +95,7 @@ struct FrameGenCBuffer {
     zero_lag_extrap: f32,
     hud_threshold: f32,
     scene_cut_thresh: f32,
-    _pad: f32,
+    debug_split_line: f32,
 }
 
 struct RenderTargetTex {
@@ -96,17 +119,33 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Strictly locates an Intel HD Graphics 4400 Family (Haswell) adapter (`VendorId == 0x8086`,
-/// DeviceId in `0x0400..=0x043F`, `0x0A00..=0x0A3F`, or `0x0D00..=0x0D3F`) so Frame Gen
-/// NEVER steals load from a discrete GPU and never attempts to run on unsupported Ironlake.
-fn find_intel_hd4400_adapter(factory: &IDXGIFactory2) -> Result<(IDXGIAdapter1, String)> {
+fn is_haswell_device_id(vendor_id: u32, dev_id: u32) -> bool {
+    vendor_id == 0x8086
+        && ((0x0400..=0x043F).contains(&dev_id)
+            || (0x0A00..=0x0A3F).contains(&dev_id)
+            || (0x0D00..=0x0D3F).contains(&dev_id))
+}
+
+fn select_capture_adapter(
+    factory: &IDXGIFactory2,
+    prefer_hd4400: bool,
+    allow_fallback: bool,
+) -> Result<(IDXGIAdapter1, IDXGIOutput, String, String)> {
+    let mut hd4400_with_output: Option<(IDXGIAdapter1, IDXGIOutput, String)> = None;
+    let mut first_with_output: Option<(IDXGIAdapter1, IDXGIOutput, String)> = None;
+
     let mut i = 0;
     loop {
         let adapter = match unsafe { factory.EnumAdapters1(i) } {
             Ok(a) => a,
             Err(_) => break,
         };
+        i += 1;
+
         let desc = unsafe { adapter.GetDesc1()? };
+        if desc.VendorId == 0x1414 && desc.DeviceId == 0x008C {
+            continue;
+        }
         let name_len = desc
             .Description
             .iter()
@@ -114,25 +153,44 @@ fn find_intel_hd4400_adapter(factory: &IDXGIFactory2) -> Result<(IDXGIAdapter1, 
             .unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..name_len]);
 
-        if desc.VendorId == 0x8086 {
-            let dev = desc.DeviceId;
-            let is_haswell = (0x0400..=0x043F).contains(&dev)
-                || (0x0A00..=0x0A3F).contains(&dev)
-                || (0x0D00..=0x0D3F).contains(&dev);
-            if is_haswell {
-                return Ok((adapter, name));
+        if let Ok(output) = unsafe { adapter.EnumOutputs(0) } {
+            if is_haswell_device_id(desc.VendorId, desc.DeviceId) && hd4400_with_output.is_none() {
+                hd4400_with_output = Some((adapter.clone(), output.clone(), name.clone()));
+            }
+            if first_with_output.is_none() {
+                first_with_output = Some((adapter, output, name));
             }
         }
-        i += 1;
+    }
+
+    if prefer_hd4400 {
+        if let Some((adp, out, name)) = hd4400_with_output {
+            return Ok((adp, out, name, "Dual-GPU HD 4400 Offload".to_string()));
+        }
+        if !allow_fallback {
+            return Err(anyhow!(
+                "Intel HD Graphics 4400 adapter with active display output was not found. \
+                Enable 'Allow Primary GPU Fallback' or connect display to iGPU."
+            ));
+        }
+    }
+
+    let has_hd4400 = hd4400_with_output.is_some();
+    if let Some((adp, out, name)) = hd4400_with_output.or(first_with_output) {
+        let mode_str = if !has_hd4400 && name.to_lowercase().contains("intel") {
+            "Intel iGPU Primary".to_string()
+        } else {
+            "Primary Adapter Direct".to_string()
+        };
+        return Ok((adp, out, name, mode_str));
     }
 
     Err(anyhow!(
-        "Intel HD Graphics 4400 Family (Haswell) DXGI adapter not found! \
-        Dual-GPU Frame Gen is locked strictly to Intel HD 4400 (DEV_04xx / DEV_0Axx / DEV_0Dxx)."
+        "No DXGI display output found on any D3D11 GPU adapter."
     ))
 }
 
-fn compile_shader(entry: &str, target: &str) -> Result<Vec<u8>> {
+pub fn compile_shader(entry: &str, target: &str) -> Result<Vec<u8>> {
     let entry_c = std::ffi::CString::new(entry)?;
     let target_c = std::ffi::CString::new(target)?;
     let mut code: Option<ID3DBlob> = None;
@@ -177,6 +235,27 @@ fn compile_shader(entry: &str, target: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Self-test used by the Diagnostics panel to verify all HLSL optical flow shaders compile cleanly.
+pub fn verify_hlsl_shaders() -> Result<usize> {
+    let vs = compile_shader("VS_Fullscreen", "vs_4_0")?;
+    let entries = [
+        "PS_LumaDownsample",
+        "PS_DownsampleR",
+        "PS_PyramidCoarse",
+        "PS_PyramidFine",
+        "PS_SmoothFlow",
+        "PS_LucasKanade",
+        "PS_Passthrough",
+        "PS_Synthesize",
+    ];
+    let mut total_bytes = vs.len();
+    for entry in entries {
+        let b = compile_shader(entry, "ps_4_0")?;
+        total_bytes += b.len();
+    }
+    Ok(total_bytes)
+}
+
 fn create_rt_texture(
     device: &ID3D11Device,
     width: u32,
@@ -219,7 +298,7 @@ fn create_rt_texture(
 fn create_overlay_window(width: i32, height: i32) -> Result<HWND> {
     unsafe {
         let hinstance = GetModuleHandleW(PCWSTR::null())?;
-        let class_name = to_wide("KBridgeFrameGenOverlay");
+        let class_name = to_wide("KBridgeFrameGenOverlayV2");
 
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
@@ -230,11 +309,9 @@ fn create_overlay_window(width: i32, height: i32) -> Result<HWND> {
         };
         RegisterClassW(&wc);
 
-        let ex_style = WS_EX_TOPMOST
-            | WS_EX_TRANSPARENT
-            | WS_EX_LAYERED
-            | WS_EX_NOACTIVATE
-            | WS_EX_TOOLWINDOW;
+        // Non-layered topmost click-through popup so DXGI_SWAP_EFFECT_FLIP_DISCARD composites cleanly
+        let ex_style =
+            WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
 
         let hwnd = CreateWindowExW(
             ex_style,
@@ -251,10 +328,13 @@ fn create_overlay_window(width: i32, height: i32) -> Result<HWND> {
             None,
         )?;
 
-        // Make the WS_EX_LAYERED click-through overlay opaque (alpha = 255) so DXGI flip frames display
-        SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
-        // Exclude our own overlay from DXGI Desktop Duplication so zero feedback loop occurs
-        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)?;
+        if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err() {
+            logger::warn(
+                "FRAMEGEN",
+                "WDA_EXCLUDEFROMCAPTURE unsupported on this OS build; falling back to WDA_MONITOR.",
+            );
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_MONITOR);
+        }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         Ok(hwnd)
     }
@@ -330,11 +410,44 @@ fn is_hotkey_pressed(vk_letter: i32) -> bool {
     }
 }
 
-pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<()> {
-    println!("\n[*] Initializing KBridge Dual-GPU Frame Gen on Intel HD Graphics 4400...");
+fn update_shared_status<F>(shared: &Option<Arc<Mutex<FrameGenLiveStatus>>>, f: F)
+where
+    F: FnOnce(&mut FrameGenLiveStatus),
+{
+    if let Some(arc) = shared {
+        if let Ok(mut guard) = arc.lock() {
+            f(&mut guard);
+        }
+    }
+}
+
+pub fn run_framegen_pipeline(
+    settings: FrameGenSettings,
+    stop_flag: Arc<AtomicBool>,
+    shared_status: Option<Arc<Mutex<FrameGenLiveStatus>>>,
+) -> Result<()> {
+    let mode: FrameGenMode = settings.engine.into();
+    let latency: LatencyMode = settings.latency.into();
+
+    logger::info(
+        "FRAMEGEN",
+        format!(
+            "Starting pipeline: {:?} | {:?} (prefer_hd4400={}, fallback={})",
+            mode, latency, settings.prefer_hd4400_offload, settings.allow_primary_gpu_fallback
+        ),
+    );
+
     let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory1()? };
-    let (adapter1, adapter_name) = find_intel_hd4400_adapter(&factory)?;
-    println!("[+] Locked Offload Adapter: {} (0% load on dGPU)", adapter_name);
+    let (adapter1, output0, adapter_name, offload_mode) = select_capture_adapter(
+        &factory,
+        settings.prefer_hd4400_offload,
+        settings.allow_primary_gpu_fallback,
+    )?;
+
+    logger::info(
+        "FRAMEGEN",
+        format!("Selected DXGI adapter '{}' [{}]", adapter_name, offload_mode),
+    );
 
     let adapter_base: IDXGIAdapter = adapter1.cast()?;
     let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
@@ -353,25 +466,33 @@ pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<(
             None,
             Some(&mut context),
         )
-        .context("D3D11CreateDevice failed on Intel HD 4400")?;
+        .with_context(|| {
+            format!(
+                "D3D11CreateDevice (Feature Level 11.0+) failed on adapter '{}'",
+                adapter_name
+            )
+        })?;
     }
     let device = device.unwrap();
     let ctx = context.unwrap();
 
-    let output0 = unsafe {
-        adapter1
-            .EnumOutputs(0)
-            .context("No active display output wired to Intel HD 4400")?
-    };
     let output1: IDXGIOutput1 = output0.cast()?;
-    let duplication: IDXGIOutputDuplication = unsafe {
+    let mut duplication: IDXGIOutputDuplication = unsafe {
         output1
             .DuplicateOutput(&device)
-            .context("DuplicateOutput failed (ensure game is Borderless Windowed and display is on HD 4400)")?
+            .context("DXGI DuplicateOutput failed (ensure Borderless Windowed mode & desktop session)")?
     };
 
-    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) } as u32;
-    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) } as u32;
+    let dupl_desc = unsafe { duplication.GetDesc() };
+    let width = dupl_desc.ModeDesc.Width.max(320);
+    let height = dupl_desc.ModeDesc.Height.max(240);
+    let res_label = format!("{}x{}", width, height);
+
+    logger::info(
+        "FRAMEGEN",
+        format!("DXGI Desktop Duplication active at {}", res_label),
+    );
+
     let hwnd = create_overlay_window(width as i32, height as i32)?;
 
     let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -391,9 +512,8 @@ pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<(
         Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
     };
 
-    let swap_chain1: IDXGISwapChain1 = unsafe {
-        factory.CreateSwapChainForHwnd(&device, hwnd, &swap_desc, None, None)?
-    };
+    let swap_chain1: IDXGISwapChain1 =
+        unsafe { factory.CreateSwapChainForHwnd(&device, hwnd, &swap_desc, None, None)? };
     let swap_chain2: IDXGISwapChain2 = swap_chain1.cast()?;
     unsafe { swap_chain2.SetMaximumFrameLatency(1)? };
     let waitable_obj: HANDLE = unsafe { swap_chain2.GetFrameLatencyWaitableObject() };
@@ -403,9 +523,9 @@ pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<(
     unsafe { device.CreateRenderTargetView(&back_buffer, None, Some(&mut back_rtv))? };
     let back_rtv = back_rtv.unwrap();
 
-    println!("[*] Compiling KBridge HLSL Optical Flow & ZeroLag-X Synthesis shaders...");
     let vs_bytes = compile_shader("VS_Fullscreen", "vs_4_0")?;
     let ps_luma_b = compile_shader("PS_LumaDownsample", "ps_4_0")?;
+    let ps_down_r_b = compile_shader("PS_DownsampleR", "ps_4_0")?;
     let ps_coarse_b = compile_shader("PS_PyramidCoarse", "ps_4_0")?;
     let ps_fine_b = compile_shader("PS_PyramidFine", "ps_4_0")?;
     let ps_smooth_b = compile_shader("PS_SmoothFlow", "ps_4_0")?;
@@ -415,6 +535,7 @@ pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<(
 
     let mut vs: Option<ID3D11VertexShader> = None;
     let mut ps_luma: Option<ID3D11PixelShader> = None;
+    let mut ps_down_r: Option<ID3D11PixelShader> = None;
     let mut ps_coarse: Option<ID3D11PixelShader> = None;
     let mut ps_fine: Option<ID3D11PixelShader> = None;
     let mut ps_smooth: Option<ID3D11PixelShader> = None;
@@ -425,6 +546,7 @@ pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<(
     unsafe {
         device.CreateVertexShader(&vs_bytes, None, Some(&mut vs))?;
         device.CreatePixelShader(&ps_luma_b, None, Some(&mut ps_luma))?;
+        device.CreatePixelShader(&ps_down_r_b, None, Some(&mut ps_down_r))?;
         device.CreatePixelShader(&ps_coarse_b, None, Some(&mut ps_coarse))?;
         device.CreatePixelShader(&ps_fine_b, None, Some(&mut ps_fine))?;
         device.CreatePixelShader(&ps_smooth_b, None, Some(&mut ps_smooth))?;
@@ -434,6 +556,7 @@ pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<(
     }
     let vs = vs.unwrap();
     let ps_luma = ps_luma.unwrap();
+    let ps_down_r = ps_down_r.unwrap();
     let ps_coarse = ps_coarse.unwrap();
     let ps_fine = ps_fine.unwrap();
     let ps_smooth = ps_smooth.unwrap();
@@ -485,14 +608,30 @@ pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<(
     lock_kernel_timer_05ms(true);
     OVERLAY_ACTIVE.store(true, Ordering::SeqCst);
 
-    println!("[+] KBridge HD 4400 Frame Gen ACTIVE ({:?} | {:?})!", mode, latency);
-    println!("[i] Ensure your game is in Borderless Windowed mode.");
-    println!("[i] Hotkeys: [Ctrl + Alt + F] Toggle Overlay | [Ctrl + Alt + Q] Quit Frame Gen");
+    update_shared_status(&shared_status, |s| {
+        s.active = true;
+        s.paused = false;
+        s.engine_label = settings.engine.label().to_string();
+        s.latency_label = settings.latency.label().to_string();
+        s.adapter_name = adapter_name.clone();
+        s.offload_mode = offload_mode.clone();
+        s.capture_resolution = res_label.clone();
+        s.last_error = None;
+    });
 
     let mut has_prev = false;
     let mut last_real_time = Instant::now();
     let mut avg_frame_dt_ms: f64 = 33.33;
+    let mut avg_synth_ms: f32 = 0.0;
     let mut last_toggle_time = Instant::now() - Duration::from_secs(1);
+
+    let mut win_start = Instant::now();
+    let mut win_captured = 0u64;
+    let mut win_presented = 0u64;
+    let mut total_captured = 0u64;
+    let mut total_synthetic = 0u64;
+    let mut total_presented = 0u64;
+    let mut total_dropped = 0u64;
 
     let mut cb_data = FrameGenCBuffer {
         texel_size: [1.0 / width as f32, 1.0 / height as f32],
@@ -501,12 +640,12 @@ pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<(
         alpha: 0.5,
         mode: (mode as u32) as f32,
         zero_lag_extrap: matches!(latency, LatencyMode::ZeroLagExtrapolation) as u32 as f32,
-        hud_threshold: 0.015,
-        scene_cut_thresh: 0.28,
-        _pad: 0.0,
+        hud_threshold: settings.hud_threshold,
+        scene_cut_thresh: settings.scene_cut_thresh,
+        debug_split_line: if settings.debug_split_line { 1.0 } else { 0.0 },
     };
 
-    loop {
+    while !stop_flag.load(Ordering::Relaxed) {
         unsafe {
             let mut msg: MSG = zeroed();
             while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
@@ -516,7 +655,7 @@ pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<(
         }
 
         if is_hotkey_pressed(b'Q' as i32) {
-            println!("[*] Stopping HD 4400 Frame Gen...");
+            logger::info("FRAMEGEN", "Stop hotkey (Ctrl+Alt+Q) pressed.");
             break;
         }
 
@@ -526,7 +665,11 @@ pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<(
             unsafe {
                 let _ = ShowWindow(hwnd, if now_on { SW_SHOWNOACTIVATE } else { SW_HIDE });
             }
-            println!("[*] Frame Gen Overlay: {}", if now_on { "ON" } else { "PAUSED" });
+            update_shared_status(&shared_status, |s| s.paused = !now_on);
+            logger::info(
+                "FRAMEGEN",
+                format!("Frame Gen state: {}", if now_on { "ACTIVE" } else { "PAUSED" }),
+            );
             last_toggle_time = Instant::now();
         }
 
@@ -541,28 +684,52 @@ pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<(
 
         match acq {
             Ok(()) => {
+                // Ignore pure cursor-move notifications where no desktop pixels changed
+                let has_new_image =
+                    frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames > 0;
+                if !has_new_image {
+                    let _ = unsafe { duplication.ReleaseFrame() };
+                    continue;
+                }
+
                 let capture_time = Instant::now();
                 let (mx0, my0) = get_cursor_pos();
 
                 let dt_ms = (capture_time - last_real_time).as_secs_f64() * 1000.0;
-                if dt_ms > 5.0 && dt_ms < 100.0 {
+                if dt_ms > 4.0 && dt_ms < 120.0 {
                     avg_frame_dt_ms = avg_frame_dt_ms * 0.8 + dt_ms * 0.2;
                 }
                 last_real_time = capture_time;
 
+                let mut copied = false;
                 if let Some(res) = desktop_res {
                     let src_tex: ID3D11Texture2D = res.cast()?;
-                    unsafe {
-                        if has_prev {
-                            ctx.CopyResource(&full_prev.tex, &full_curr.tex);
-                            ctx.CopyResource(&luma4_prev.tex, &luma4_curr.tex);
-                            ctx.CopyResource(&luma8_prev.tex, &luma8_curr.tex);
+                    let mut src_desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+                    unsafe { src_tex.GetDesc(&mut src_desc) };
+                    if src_desc.Width == width && src_desc.Height == height {
+                        unsafe {
+                            if has_prev {
+                                ctx.CopyResource(&full_prev.tex, &full_curr.tex);
+                                ctx.CopyResource(&luma4_prev.tex, &luma4_curr.tex);
+                                ctx.CopyResource(&luma8_prev.tex, &luma8_curr.tex);
+                            }
+                            ctx.CopyResource(&full_curr.tex, &src_tex);
                         }
-                        ctx.CopyResource(&full_curr.tex, &src_tex);
+                        copied = true;
+                    } else {
+                        total_dropped += 1;
                     }
                 }
                 let _ = unsafe { duplication.ReleaseFrame() };
 
+                if !copied {
+                    continue;
+                }
+
+                total_captured += 1;
+                win_captured += 1;
+
+                cb_data.flow_texel_size = [1.0 / w4 as f32, 1.0 / h4 as f32];
                 update_cb(&ctx, &cb, &cb_data);
                 run_pass(
                     &ctx,
@@ -579,7 +746,7 @@ pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<(
                     run_pass(
                         &ctx,
                         &vs,
-                        &ps_luma,
+                        &ps_down_r,
                         &luma8_curr.rtv,
                         &[None, Some(luma4_curr.srv.clone())],
                         &sampler,
@@ -609,9 +776,16 @@ pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<(
                         width,
                         height,
                     );
-                    let _ = unsafe { swap_chain1.Present(0, DXGI_PRESENT(0)) };
+                    let pres_hr = unsafe { swap_chain1.Present(0, DXGI_PRESENT(0)) };
+                    if pres_hr.is_ok() {
+                        total_presented += 1;
+                        win_presented += 1;
+                    } else {
+                        total_dropped += 1;
+                    }
                 }
 
+                let synth_t0 = Instant::now();
                 let final_flow_srv = match mode {
                     FrameGenMode::PyramidOpticalFlow => {
                         cb_data.flow_texel_size = [1.0 / w8 as f32, 1.0 / h8 as f32];
@@ -710,7 +884,21 @@ pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<(
                     width,
                     height,
                 );
-                let _ = unsafe { swap_chain1.Present(0, DXGI_PRESENT(0)) };
+                let synth_dt = synth_t0.elapsed().as_secs_f32() * 1000.0;
+                avg_synth_ms = if avg_synth_ms == 0.0 {
+                    synth_dt
+                } else {
+                    avg_synth_ms * 0.8 + synth_dt * 0.2
+                };
+
+                let pres_synth_hr = unsafe { swap_chain1.Present(0, DXGI_PRESENT(0)) };
+                if pres_synth_hr.is_ok() {
+                    total_synthetic += 1;
+                    total_presented += 1;
+                    win_presented += 1;
+                } else {
+                    total_dropped += 1;
+                }
 
                 if matches!(latency, LatencyMode::ClassicInterpolation) {
                     high_precision_wait(target_gen_time);
@@ -728,13 +916,82 @@ pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<(
                         width,
                         height,
                     );
-                    let _ = unsafe { swap_chain1.Present(0, DXGI_PRESENT(0)) };
+                    let pres_real_hr = unsafe { swap_chain1.Present(0, DXGI_PRESENT(0)) };
+                    if pres_real_hr.is_ok() {
+                        total_presented += 1;
+                        win_presented += 1;
+                    } else {
+                        total_dropped += 1;
+                    }
+                }
+
+                if win_start.elapsed() >= Duration::from_millis(500) {
+                    let secs = win_start.elapsed().as_secs_f32().max(0.1);
+                    let base_fps = win_captured as f32 / secs;
+                    let eff_fps = win_presented as f32 / secs;
+                    let cap_ms = avg_frame_dt_ms as f32;
+                    let sm = avg_synth_ms;
+
+                    update_shared_status(&shared_status, |s| {
+                        s.base_fps = base_fps;
+                        s.effective_fps = eff_fps;
+                        s.avg_capture_ms = cap_ms;
+                        s.avg_synth_ms = sm;
+                        s.captured_frames = total_captured;
+                        s.synthetic_frames = total_synthetic;
+                        s.presented_frames = total_presented;
+                        s.dropped_frames = total_dropped;
+                    });
+
+                    win_start = Instant::now();
+                    win_captured = 0;
+                    win_presented = 0;
                 }
             }
-            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                if win_start.elapsed() >= Duration::from_millis(750) {
+                    let secs = win_start.elapsed().as_secs_f32().max(0.1);
+                    let base_fps = win_captured as f32 / secs;
+                    let eff_fps = win_presented as f32 / secs;
+                    update_shared_status(&shared_status, |s| {
+                        s.base_fps = base_fps;
+                        s.effective_fps = eff_fps;
+                        s.captured_frames = total_captured;
+                        s.synthetic_frames = total_synthetic;
+                        s.presented_frames = total_presented;
+                        s.dropped_frames = total_dropped;
+                    });
+                    win_start = Instant::now();
+                    win_captured = 0;
+                    win_presented = 0;
+                }
+            }
+            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                logger::warn(
+                    "FRAMEGEN",
+                    "DXGI Desktop Duplication access lost (UAC/mode switch); recreating session...",
+                );
+                drop(duplication);
+                thread::sleep(Duration::from_millis(250));
+                match unsafe { output1.DuplicateOutput(&device) } {
+                    Ok(new_dupl) => {
+                        duplication = new_dupl;
+                        has_prev = false;
+                        logger::info("FRAMEGEN", "DXGI Desktop Duplication recovered.");
+                    }
+                    Err(rec_err) => {
+                        let msg = format!("Failed to recover Desktop Duplication: {}", rec_err);
+                        logger::error("FRAMEGEN", &msg);
+                        update_shared_status(&shared_status, |s| s.last_error = Some(msg.clone()));
+                        return Err(anyhow!(msg));
+                    }
+                }
+            }
             Err(e) => {
-                println!("[!] DXGI Desktop Duplication lost ({}), exiting Frame Gen.", e);
-                break;
+                let msg = format!("DXGI Desktop Duplication error: {}", e);
+                logger::error("FRAMEGEN", &msg);
+                update_shared_status(&shared_status, |s| s.last_error = Some(msg.clone()));
+                return Err(anyhow!(msg));
             }
         }
     }
@@ -742,5 +999,47 @@ pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<(
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
+    lock_kernel_timer_05ms(false);
+
+    update_shared_status(&shared_status, |s| {
+        s.active = false;
+        s.paused = false;
+    });
+    logger::info(
+        "FRAMEGEN",
+        format!(
+            "Frame Gen stopped (captured={}, synthetic={}, presented={}, dropped={}).",
+            total_captured, total_synthetic, total_presented, total_dropped
+        ),
+    );
     Ok(())
+}
+
+pub fn run_hd4400_framegen(mode: FrameGenMode, latency: LatencyMode) -> Result<()> {
+    let settings = FrameGenSettings {
+        enabled: true,
+        engine: match mode {
+            FrameGenMode::PyramidOpticalFlow => FrameGenEngine::PyramidOpticalFlow,
+            FrameGenMode::UltraLiteLucasKanade => FrameGenEngine::UltraLiteLucasKanade,
+            FrameGenMode::AdaptiveVideoSmoother => FrameGenEngine::AdaptiveVideoSmoother,
+        },
+        latency: match latency {
+            LatencyMode::ZeroLagExtrapolation => FrameGenLatency::ZeroLagExtrapolation,
+            LatencyMode::ClassicInterpolation => FrameGenLatency::ClassicInterpolation,
+        },
+        ..Default::default()
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    run_framegen_pipeline(settings, stop, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_hlsl_framegen_shaders_compile_via_d3dcompile() {
+        let total_dxbc_bytes = verify_hlsl_shaders().expect("HLSL shaders failed to compile");
+        assert!(total_dxbc_bytes > 1024, "Expected compiled DXBC shaders");
+    }
 }

@@ -1,16 +1,36 @@
-# kbridge v0.6.1 — Ultimate Driver Patcher + HD 4400 Dual-GPU `ZeroLag-X` Frame Gen
+# KBridge v2.0 — Liquid Glass Driver Patcher, Zero-Spike Daemon, `ZeroLag-X` Frame Gen & RTSS Overlay
 
-All-in-one Rust driver patcher, native WinTrust catalog signer, invisible anti-stutter daemon, and **custom Dual-GPU Offload 2x Frame Generation engine** for Intel HD Graphics (`Ironlake 15.22.58.2993` & `Haswell HD 4400 Family 15.36/15.40`).
+All-in-one native Rust graphics suite for Intel HD Graphics (`Ironlake 15.22.58.2993` & `Haswell HD 4400 Family 15.36/15.40`) and dual-GPU offload laptops on Windows 10/11.
 
-## Custom Frame Gen Engine (`Option [9]` — Intel HD 4400 Only)
-Designed specifically for **Dual-GPU Offload** (your discrete GPU renders the game at 100% speed while the **Intel HD 4400** runs zero-copy DXGI Desktop Duplication + HLSL Optical Flow + overlay presentation with **0% load on the dGPU**):
+## What's New in v2.0
 
-1. **Pyramid Optical Flow (`2x`)**: Two-level coarse-to-fine (`1/8` -> `1/4` res) block matching + 3x3 vector smoothing + disocclusion masking + static HUD lock.
-2. **Ultra-Lite Lucas-Kanade (`2x`)**: Single-pass `PS 4.0` gradient optical flow at `1/4` res (~50% lower shader cost).
-3. **Adaptive Video Smoother (`24/30 -> 60 fps`)**: Scene-cut detection + temporal smoothing tuned for anime, movies, and YouTube.
+1. **Zero-Spike Anti-Stutter Daemon (`< 2%` boot CPU, `< 1%` idle CPU)**
+   - **Root causes eliminated:** Removed synchronous boot-time `schtasks /Change` spawns, replaced `Priority 0` realtime logon execution with staggered `8s` delayed startup (`Priority 7` + `BELOW_NORMAL_PRIORITY_CLASS`), replaced `EVENT_OBJECT_FOCUS` boot storms with `EVENT_SYSTEM_FOREGROUND` only, replaced 200ms `PeekMessageW` polling with kernel `MsgWaitForMultipleObjectsEx`, fixed physical-core mask calculation via `GetLogicalProcessorInformation`, and guarded Standby RAM purges behind a 45s post-boot grace period.
+   - **Dynamic 0.5 ms Timer:** Only locks 0.5 ms kernel timer resolution while Frame Gen or a tracked game/media profile is active.
+2. **Built-In RTSS-Style Performance Overlay**
+   - Translucent Liquid Glass HUD (`UpdateLayeredWindow` + `WDA_EXCLUDEFROMCAPTURE` + `ab_glyph` anti-aliased monospace rendering).
+   - Displays **Base vs Generated/Effective FPS**, **Frametime (ms) + sparkline graph**, **GPU % / Temp / VRAM**, **CPU % / RAM**, and **FG Status Badge** (`FG: ACTIVE (2x)` / `FG: PAUSED` / `FG: INACTIVE`).
+   - Global toggle hotkey (`Ctrl + Shift + O`, customizable), 4-corner placement, opacity, and font size controls.
+3. **Reliable Frame Generation + Built-In Verification Diagnostics**
+   - Fixed `app.manifest` (`PerMonitorV2` DPI awareness) + `IDXGIOutputDuplication::GetDesc` sizing so capture textures match physical screen resolution at 125%/150% DPI scaling.
+   - Removed `WS_EX_LAYERED` from the `DXGI_SWAP_EFFECT_FLIP_DISCARD` presentation window, ignored pointer-only `AcquireNextFrame` updates, added `PS_DownsampleR` for single-channel `R16_FLOAT` pyramid downsampling, fixed Classic Interpolation warp signs, and added `DXGI_ERROR_ACCESS_LOST` recovery.
+   - Built-in **Diagnostics / Logs** panel audits driver registry flags, verifies live HLSL shader compilation (`D3DCompile`), enumerates DXGI adapters/outputs, and reports live captured/synthetic/presented/dropped frame counts.
+4. **Liquid Glass Black & Blue UI + OS Integration**
+   - Frameless hardware-accelerated `eframe`/`egui` GUI with Windows Acrylic backdrop (`#07090E` obsidian + `#00A8FF` electric cyan), custom embedded multi-resolution icon, **System Tray** minimization (`Open UI`, `Toggle Overlay`, `Toggle Frame Gen`, `Restart Daemon`, `Exit`), **Per-Game/App Profiles**, **Safe Rollback**, and **Start Menu `.lnk` integration**.
 
-### Custom Ultra-Low-Latency Technique: `ZeroLag-X`
-- **0-Frame Hold Predictive Extrapolation**: Displays `Frame[N]` the exact microsecond DXGI delivers it (eliminating the ~33 ms 1-frame hold of standard interpolation), then warps forward (`t = +0.5`) with disocclusion inpainting and static-HUD protection.
-- **Live Mouse-Delta Camera-Vector Injection**: Samples real-time mouse delta (`dx, dy`) between `Frame[N]` capture and synthetic midpoint presentation to steer camera-pan extrapolation before the dGPU finishes rendering `Frame[N+1]`.
-- **1-Frame Waitable Flip Queue (`IDXGISwapChain2::SetMaximumFrameLatency(1)`) + 0.5 ms Kernel Timer JIT Pacing + `WDA_EXCLUDEFROMCAPTURE`**.
-- **In-Game Hotkeys**: `Ctrl + Alt + F` toggles the overlay on/off; `Ctrl + Alt + Q` exits Frame Gen.
+## Building & Testing
+
+```powershell
+# Run unit tests (including live HLSL D3DCompile verification)
+cargo test
+
+# Build optimized release binary with embedded icon & PerMonitorV2 admin manifest
+cargo build --release
+```
+
+## Installing & Running
+
+- **GUI Mode (Default):** Run `target\release\kbridge.exe`
+- **Start Menu & Auto-Start Installation:** Run `.\scripts\install_kbridge.ps1` (or click **Install App & Start Menu Shortcut** in **Settings**)
+- **Headless Daemon Mode:** `kbridge.exe --daemon`
+- **Legacy CLI Menu:** `kbridge.exe --cli`

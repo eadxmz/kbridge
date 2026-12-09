@@ -1,4 +1,6 @@
+use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicU16, Ordering};
 use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC, HDC};
@@ -6,6 +8,7 @@ use windows_sys::Win32::UI::ColorSystem::SetDeviceGammaRamp;
 use winreg::enums::*;
 use winreg::RegKey;
 
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static CACHE_BUSTER_BIT: AtomicU16 = AtomicU16::new(0);
 
 #[repr(C)]
@@ -16,7 +19,8 @@ pub struct GammaRamp {
     pub blue: [u16; 256],
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ColorConfig {
     pub gamma: f32,
     pub brightness: f32,
@@ -39,6 +43,8 @@ impl Default for ColorConfig {
     }
 }
 
+/// Disables the Windows Calibration Loader scheduled task once during setup/tweaks.
+/// Never called during background daemon startup to avoid boot-time schtasks CPU spikes.
 pub fn disable_windows_color_conflicts() {
     let _ = Command::new("schtasks")
         .args([
@@ -47,7 +53,21 @@ pub fn disable_windows_color_conflicts() {
             r"\Microsoft\Windows\WindowsColorSystem\Calibration Loader",
             "/DISABLE",
         ])
+        .creation_flags(CREATE_NO_WINDOW)
         .output();
+}
+
+pub fn restore_windows_color_defaults() {
+    let _ = Command::new("schtasks")
+        .args([
+            "/Change",
+            "/TN",
+            r"\Microsoft\Windows\WindowsColorSystem\Calibration Loader",
+            "/ENABLE",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    apply_gamma_ramp_force(&ColorConfig::default());
 }
 
 pub fn read_intel_cui_color_from_registry() -> Option<ColorConfig> {
@@ -102,5 +122,28 @@ pub fn apply_gamma_ramp_force(cfg: &ColorConfig) -> bool {
         let ok = SetDeviceGammaRamp(hdc, &target as *const _ as *const c_void) != 0;
         ReleaseDC(std::ptr::null_mut(), hdc);
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gamma_ramp_monotonic_and_cache_buster() {
+        let cfg = ColorConfig {
+            gamma: 1.15,
+            contrast: 1.05,
+            brightness: 0.0,
+            ..Default::default()
+        };
+        let ramp = build_gamma_ramp(&cfg);
+        assert_eq!(ramp.red[0], 0);
+        assert!(ramp.red[255] >= 65000);
+        for i in 1..256 {
+            assert!(ramp.red[i] >= ramp.red[i - 1]);
+            assert!(ramp.green[i] >= ramp.green[i - 1]);
+            assert!(ramp.blue[i] >= ramp.blue[i - 1]);
+        }
     }
 }
